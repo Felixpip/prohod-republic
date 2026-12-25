@@ -1415,6 +1415,11 @@ loader.load(MODEL, (gltf) => {
     for (const m of mats) {
       if (!m) continue;
       m.side = THREE.DoubleSide;
+      /* ВАЖНО ДЛЯ FPS: прозрачный двусторонний материал three.js по умолчанию
+         рисует в ДВА прохода (сначала изнанку, потом лицо). Вся модель у нас
+         полупрозрачная и DoubleSide — значит, каждый кадр рисовалась дважды.
+         Один проход даёт почти вдвое меньше работы на видеокарту. */
+      m.forceSinglePass = true;
 
       /* модели из Компаса приходят с почти чёрными цветами — подтягиваем */
       if (m.color) {
@@ -1454,7 +1459,14 @@ loader.load(MODEL, (gltf) => {
      иначе все предметы внутри тоже становятся полупрозрачными и при отдалении
      сливаются в белёсое пятно (цвета пропадают). Список стен заполняется ниже,
      когда уже известен габарит модели modelBox. */
-  console.info(`[walker] мешей модели: ${meshes.length}, дверей (проходимых): ${doorMeshes.length}`);
+  {
+    let tris = 0;
+    for (const o of meshes) {
+      const g = o.geometry;
+      tris += g.index ? g.index.count / 3 : (g.attributes.position ? g.attributes.position.count / 3 : 0);
+    }
+    console.info(`[walker] мешей модели: ${meshes.length}, дверей (проходимых): ${doorMeshes.length}, треугольников: ${Math.round(tris)}`);
+  }
 
   /* col_* прячем и НЕ используем: это грубые коробки по габариту объекта,
      из-за них пола нет, а дверные проёмы зашиты наглухо. Считаем столкновения
@@ -2332,11 +2344,34 @@ function floorY() {
 /* ═══════════════════════════ цикл ═══════════════════════════ */
 
 let fpsAcc = 0, fpsN = 0, fps = 0;
+let hudT = 0;
 const $hud = document.getElementById('hud');
 
+/* РАЗРЕШЕНИЕ — главный рычаг FPS.
+   Раньше рисовали в 1.5× плотности пикселей (на HiDPI-экране это в 2,25 раза
+   больше точек, чем 1×, и в 4,5 раза, чем 0,7×). Теперь стартуем с 1× и
+   подстраиваемся сами: просело ниже 40 FPS — снижаем плотность на 25%,
+   стабильно выше 57 — возвращаем обратно (до 2×). */
 const MAX_PR = Math.min(devicePixelRatio, 2);
-let pr = Math.min(devicePixelRatio, 1.5);
+const MIN_PR = 0.5;
+let pr = Math.min(devicePixelRatio, 1);
 renderer.setPixelRatio(pr);
+let prCooldown = 0;
+function adaptResolution(dt) {
+  prCooldown -= dt;
+  if (prCooldown > 0 || !ready || vrMode) return;
+  if (fps > 0 && fps < 40 && pr > MIN_PR + 1e-3) {
+    pr = Math.max(MIN_PR, +(pr - 0.25).toFixed(2));
+    renderer.setPixelRatio(pr);
+    prCooldown = 1.0;
+    console.info(`[walker] разрешение снижено до ${Math.round(pr * 100)}% (${fps} FPS)`);
+  } else if (fps > 57 && pr < MAX_PR - 1e-3) {
+    pr = Math.min(MAX_PR, +(pr + 0.25).toFixed(2));
+    renderer.setPixelRatio(pr);
+    prCooldown = 3.0;
+    console.info(`[walker] разрешение повышено до ${Math.round(pr * 100)}% (${fps} FPS)`);
+  }
+}
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
@@ -2348,6 +2383,7 @@ renderer.setAnimationLoop(() => {
 
   fpsAcc += dt; fpsN++;
   if (fpsAcc >= 0.5) { fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+  adaptResolution(dt);
 
   /* мышиный ввод копим за кадр и применяем один раз — иначе дёргается */
   if (mdx || mdy) { look(mdx, mdy, SENS_MOUSE); mdx = 0; mdy = 0; }
@@ -2499,12 +2535,16 @@ renderer.setAnimationLoop(() => {
 
   if (ready) updateCallouts();
 
-  if (ready) {
+  /* HUD переписываем 4 раза в секунду, а не каждый кадр: пересборка innerHTML
+     на 60 Гц — это лишний парсинг HTML и перерасчёт вёрстки на каждом кадре. */
+  hudT -= dt;
+  if (ready && hudT <= 0) {
+    hudT = 0.25;
     $hud.innerHTML =
       `<b>FPS</b> ${fps} &nbsp; <b>X</b> ${feet.x.toFixed(1)} ` +
       `<b>Y</b> ${feet.y.toFixed(1)} <b>Z</b> ${feet.z.toFixed(1)}` +
       (floorFound ? '' : ' &nbsp; <b>пол:</b> нет') +
-      ` &nbsp; <b>камера:</b> ${MODE_NAMES[mode]}`;
+      ` &nbsp; <b>камера:</b> ${MODE_NAMES[mode]} &nbsp; <b>разр.</b> ${Math.round(pr * 100)}%`;
   }
 });
 
